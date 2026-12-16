@@ -21,10 +21,10 @@ class _DUTMem2Block(Module):
 
 
 class _DUTBlock2Mem(Module):
-    def __init__(self):
+    def __init__(self, size=64):
         bus = wishbone.Interface(data_width=32, adr_width=30)
         self.submodules.dma = SDBlock2MemDMA(bus, endianness="little")
-        self.submodules.sram = wishbone.SRAM(64, bus=bus)
+        self.submodules.sram = wishbone.SRAM(size, bus=bus)
 
 
 def _words(data):
@@ -32,6 +32,35 @@ def _words(data):
 
 
 class TestDMA(unittest.TestCase):
+    def test_block2mem_last_marks_block_not_whole_dma(self):
+        dut = _DUTBlock2Mem(2048)
+        data = [(i * 73 + i // 256) & 255 for i in range(1024)]
+        def gen():
+            dma = dut.dma.dma
+            yield dma._base.storage.eq(0)
+            yield dma._length.storage.eq(len(data))
+            yield dma._enable.storage.eq(1)
+            yield
+            for i, value in enumerate(data):
+                yield dut.dma.sink.valid.eq(1)
+                yield dut.dma.sink.first.eq(i % 512 == 0)
+                yield dut.dma.sink.last.eq(i % 512 == 511)
+                yield dut.dma.sink.data.eq(value)
+                yield
+                while not (yield dut.dma.sink.ready):
+                    yield
+            yield dut.dma.sink.valid.eq(0)
+            for _ in range(4096):
+                if (yield dma._done.status):
+                    break
+                yield
+            else:
+                self.fail("multi-block DMA did not complete")
+            self.assertEqual((yield dma._offset.status), len(data) // 4)
+            for i, expected in enumerate(_words(data)):
+                self.assertEqual((yield dut.sram.mem[i]), expected)
+        run_simulation(dut, gen())
+
     def test_mem2block_disable_flushes(self):
         data = list(range(16)) + list(range(0x80, 0x90))
         dut  = _DUTMem2Block(_words(data))

@@ -53,6 +53,83 @@ class _EndpointPair:
 
 
 class TestSDCore(unittest.TestCase):
+    def test_stalled_read_abort_returns_core_to_idle(self):
+        phy = _FakePHY()
+        dut = SDCore(phy)
+        reading = dut.fsm.ongoing("DATA-READ")
+
+        def host():
+            yield phy.cmdw.sink.ready.eq(1)
+            yield phy.datar.sink.ready.eq(1)
+            yield dut.block_count.storage.eq(1)
+            yield dut.block_length.storage.eq(64)
+            yield dut.cmd_command.fields.cmd_type.eq(SDCARD_CTRL_RESPONSE_SHORT)
+            yield dut.cmd_command.fields.data_type.eq(SDCARD_CTRL_DATA_TRANSFER_READ)
+            yield dut.cmd_send.wr_stb.eq(1)
+            yield
+            yield dut.cmd_send.wr_stb.eq(0)
+            for _ in range(40):
+                if (yield phy.cmdr.sink.valid):
+                    break
+                yield
+            else:
+                self.fail("command never armed")
+            yield phy.cmdr.source.valid.eq(1)
+            yield phy.cmdr.source.last.eq(1)
+            yield
+            yield phy.cmdr.source.valid.eq(0)
+            for _ in range(5):
+                yield
+            self.assertTrue((yield reading))
+            self.assertFalse((yield dut.data_event.fields.done))
+            yield dut.read_abort.eq(1)
+            yield
+            self.assertTrue((yield phy.datar.abort))
+            yield dut.read_abort.eq(0)
+            for _ in range(3):
+                yield
+            self.assertFalse((yield reading))
+            self.assertTrue((yield dut.data_event.fields.done))
+            self.assertTrue((yield dut.data_event.fields.error))
+
+        run_simulation(dut, host())
+
+    def test_buffered_read_descriptor_counts_only_handshakes(self):
+        phy = _FakePHY()
+        dut = SDCore(phy)
+        accepted = []
+        def host():
+            yield phy.cmdw.sink.ready.eq(1)
+            # A descriptor buffer is ready while empty, including after the
+            # last request. Ready by itself must not advance the block count.
+            yield phy.datar.sink.ready.eq(1)
+            yield dut.block_length.storage.eq(512)
+            yield dut.block_count.storage.eq(1)
+            yield dut.cmd_command.fields.cmd_type.eq(SDCARD_CTRL_RESPONSE_SHORT)
+            yield dut.cmd_command.fields.data_type.eq(SDCARD_CTRL_DATA_TRANSFER_READ)
+            yield dut.cmd_send.wr_stb.eq(1)
+            yield
+            yield dut.cmd_send.wr_stb.eq(0)
+            for _ in range(128):
+                if (yield phy.datar.sink.valid) and (yield phy.datar.sink.ready):
+                    accepted.append((yield phy.datar.sink.last))
+                yield
+        def response():
+            for _ in range(64):
+                if (yield phy.cmdr.sink.valid):
+                    break
+                yield
+            else:
+                self.fail("command did not reach response phase")
+            for i in range(6):
+                yield phy.cmdr.source.valid.eq(1)
+                yield phy.cmdr.source.last.eq(i == 5)
+                yield phy.cmdr.source.status.eq(SDCARD_STREAM_STATUS_OK)
+                yield
+            yield phy.cmdr.source.valid.eq(0)
+        run_simulation(dut, [host(), response()])
+        self.assertEqual(accepted, [1])
+
     def test_read_data_reception_starts_during_cmd_response(self):
         phy = _FakePHY()
         dut = SDCore(phy)

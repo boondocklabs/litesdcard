@@ -36,27 +36,35 @@ def _sdpads_layout(data_width=4):
             ("oe", 1)
         ]),
         ("data_i_ce", 1),
+        ("cmd_i_ce", 1),
+        ("cmd_frame", 1),
     ]
 
 # SDCard PHY Clocker -------------------------------------------------------------------------------
 
 class SDPHYClocker(LiteXModule):
-    def __init__(self):
-        self.divider = CSRStorage(9, reset=256)
+    def __init__(self, divider_bits=9, max_divider_shift=1, registered_ce=False):
+        self.registered_ce = registered_ce
+        self.divider = CSRStorage(divider_bits, reset=256)
         self.stop    = Signal()        # Stop input (for speed handling/backpressure).
         self.ce      = Signal()        # CE output  (for logic running in sys_clk domain).
         self.clk_en  = Signal(reset=1) # Clk enable input (from logic running in sys_clk domain).
         self.clk     = Signal()        # Clk output (for SDCard pads).
+        self.force_run = Signal()     # Keep SDCLK running between commands.
+        self.force_low = Signal()     # Glitchless low hold for CMD11 switching.
+        self.low_active = Signal()    # Low hold has reached the clock output.
+        self.fast_mode = Signal()     # One bit per PHY cycle; requires DDR clock IO.
+        self.divider_shift = Signal(max=max_divider_shift + 1) # Legacy-clock compatibility prescale.
 
         # # #
 
         # SDCard Clk Divider Generation.
         clk   = Signal()
-        half  = Signal(10) # >= 1 : half-period in sys-clk cycles.
-        count = Signal(10)
+        half  = Signal(divider_bits + max_divider_shift)
+        count = Signal(divider_bits + max_divider_shift)
 
         # half = max(1, ceil((storage + 1) / 2)).
-        self.comb += half.eq((self.divider.storage + 1) >> 1)
+        self.comb += half.eq(((self.divider.storage + 1) >> 1) << self.divider_shift)
 
         self.sync += [
             If(~self.stop,
@@ -72,14 +80,28 @@ class SDPHYClocker(LiteXModule):
         # SDCard CE Generation.
         clk_d = Signal()
         self.sync += clk_d.eq(clk)
-        self.comb += self.ce.eq(clk & ~clk_d)
+        # Some protocol states drive clk_en from pads_out.ready (our CE).
+        # Register the run request to keep the full-rate path acyclic.
+        fast_run = Signal()
+        self.sync += fast_run.eq(self.clk_en | self.force_run)
+        fast_enable = fast_run & ~self.stop & ~self.low_active
+        if registered_ce:
+            self.sync += self.ce.eq(Mux(self.fast_mode, fast_enable, clk & ~clk_d))
+        else:
+            fast_ce = Signal()
+            self.sync += fast_ce.eq(fast_enable)
+            self.comb += self.ce.eq(Mux(self.fast_mode, fast_ce, clk & ~clk_d))
 
         # Ensure we don't get short pulses on the SDCard Clk.
         ce_delayed = Signal()
         ce_latched = Signal()
-        self.sync += If(clk_d, ce_delayed.eq(self.clk_en))
-        self.comb += If(clk_d, ce_latched.eq(self.clk_en)).Else(ce_latched.eq(ce_delayed))
-        self.comb += self.clk.eq(~clk & ce_latched)
+        run = self.clk_en | self.force_run
+        self.sync += If(clk_d, ce_delayed.eq(run))
+        self.comb += If(clk_d, ce_latched.eq(run)).Else(ce_latched.eq(ce_delayed))
+        # SDPHYIO inverts this signal. Latch only in the physical clock's low
+        # half-cycle, so entering/leaving a hold cannot shorten a high pulse.
+        self.sync += If(self.fast_mode | ~clk, self.low_active.eq(self.force_low))
+        self.comb += self.clk.eq(Mux(self.low_active, 1, ~clk & ce_latched))
 
 # SDCard PHY Read ----------------------------------------------------------------------------------
 
@@ -173,12 +195,13 @@ class SDPHYCMDW(LiteXModule):
         count = Signal(8)
 
         self.fsm = fsm = FSM(reset_state="IDLE")
+        # Completion must not depend combinatorially on the shared clock CE.
+        # A queued byte is not complete while waiting for its first bit clock.
+        self.comb += self.done.eq(fsm.ongoing("IDLE") & ~sink.valid)
         fsm.act("IDLE",
             NextValue(count, 0),
             If(sink.valid & pads_out.ready,
                 NextState("WRITE")
-            ).Else(
-                self.done.eq(1),
             )
         )
         fsm.act("WRITE",
@@ -218,32 +241,175 @@ class SDPHYCMDW(LiteXModule):
 
 # SDCard PHY Command Read --------------------------------------------------------------------------
 
+class SDPHYCMDWPacket(LiteXModule):
+    """Buffer one standard 48-bit SD command before full-rate serialization."""
+    def __init__(self, sdpads_layout, with_frame_input=False):
+        self.pads_in = stream.Endpoint(sdpads_layout)
+        self.pads_out = pads_out = stream.Endpoint(sdpads_layout)
+        self.sink = sink = stream.Endpoint([("data", 8), ("cmd_type", 2)])
+        self.done = Signal()
+        self.frame_active = Signal()
+        frame = Signal(48)
+        byte_count = Signal(3)
+        bit_count = Signal(6)
+        tail_count = Signal(3)
+        no_response = Signal()
+        self.fsm = fsm = FSM(reset_state="COLLECT")
+        if with_frame_input:
+            self.packet = packet = stream.Endpoint([("frame", 48), ("cmd_type", 2)])
+            self.comb += self.done.eq(fsm.ongoing("COLLECT") & ~packet.valid)
+            fsm.act("COLLECT",
+                packet.ready.eq(1),
+                If(packet.valid,
+                    NextValue(frame, packet.frame),
+                    NextValue(bit_count, 0),
+                    NextValue(tail_count, 0),
+                    NextValue(no_response, packet.cmd_type == SDCARD_CTRL_RESPONSE_NONE),
+                    NextState("ARM"),
+                ),
+            )
+            # Start after a qualified SDCLK edge. An asynchronous command
+            # arrival can otherwise enable CMD and its first bit on the
+            # very edge the card is using to sample that bit.
+            fsm.act("ARM",
+                pads_out.clk.eq(1),
+                If(pads_out.ready, NextState("TURNAROUND")),
+            )
+            # Drive idle high while the external translator changes direction.
+            # Keep the actual start bit separate from these two idle clocks.
+            fsm.act("TURNAROUND",
+                pads_out.clk.eq(1), pads_out.cmd.oe.eq(1), pads_out.cmd.o.eq(1),
+                If(pads_out.ready,
+                    NextValue(tail_count, tail_count + 1),
+                    If(tail_count == 1,
+                        NextValue(tail_count, 0),
+                        NextState("WRITE"),
+                    ),
+                ),
+            )
+            # Hold the end-bit level through one more clock before releasing CMD.
+            fsm.act("RELEASE",
+                pads_out.clk.eq(1), pads_out.cmd.oe.eq(1), pads_out.cmd.o.eq(1),
+                If(pads_out.ready, NextState("COLLECT")),
+            )
+        else:
+            self.comb += self.done.eq(fsm.ongoing("COLLECT") & (byte_count == 0) & ~sink.valid)
+            fsm.act("COLLECT",
+                sink.ready.eq(1),
+                If(sink.valid,
+                    NextValue(frame, Cat(sink.data, frame)),
+                    NextValue(byte_count, byte_count + 1),
+                    If(sink.last,
+                        NextValue(byte_count, 0),
+                        NextValue(bit_count, 0),
+                        NextValue(tail_count, 0),
+                        NextValue(no_response, sink.cmd_type == SDCARD_CTRL_RESPONSE_NONE),
+                        NextState("WRITE"))))
+        fsm.act("WRITE",
+            self.frame_active.eq(1),
+            pads_out.clk.eq(1), pads_out.cmd.oe.eq(1), pads_out.cmd.o.eq(frame[47]),
+            If(pads_out.ready,
+                NextValue(frame, frame << 1),
+                NextValue(bit_count, bit_count + 1),
+                If(bit_count == 47,
+                    If(no_response, NextState("CLK8")).Else(NextState("RELEASE" if with_frame_input else "COLLECT")))))
+        fsm.act("CLK8",
+            pads_out.clk.eq(1), pads_out.cmd.oe.eq(1), pads_out.cmd.o.eq(1),
+            If(pads_out.ready,
+                NextValue(tail_count, tail_count + 1),
+                If(tail_count == 7, NextState("COLLECT"))))
+
+
+class SDPHYResponseCapture(LiteXModule):
+    """Capture wire bytes without depending on the response consumer's ready."""
+    def __init__(self, sdpads_layout):
+        self.pads_in = pads_in = stream.Endpoint(sdpads_layout)
+        self.source = source = stream.Endpoint([("data", 8)])
+        self.reset = Signal()
+        self.enable = Signal()
+        self.bit_index = bit_index = Signal(3)
+        self.started = started = Signal()
+        self.overflow = Signal()
+        shift = Signal(8)
+        input_bit, input_valid = Signal(), Signal()
+        self.sync += [
+            input_bit.eq(pads_in.cmd.i),
+            input_valid.eq(pads_in.valid & self.enable & ~self.reset),
+        ]
+        octet = Cat(input_bit, shift[:7])
+        # Enough space for the entire 136-bit R2 response, even when the
+        # command bridge stalls. Reset between response descriptors.
+        self.fifo = fifo = ResetInserter()(stream.SyncFIFO([("data", 8)], 32, buffered=True))
+        sample = Signal()
+        self.comb += [
+            sample.eq(self.enable & ~self.reset & input_valid & (started | ~input_bit)),
+            fifo.reset.eq(self.reset),
+            fifo.sink.valid.eq(sample & (bit_index == 7)),
+            fifo.sink.data.eq(octet),
+            fifo.source.connect(source),
+        ]
+        self.sync += If(self.reset,
+            started.eq(0), bit_index.eq(0), self.overflow.eq(0),
+        ).Elif(sample,
+            started.eq(1), bit_index.eq(bit_index + 1), shift.eq(octet),
+            If((bit_index == 7) & ~fifo.sink.ready, self.overflow.eq(1)),
+        )
+
+
 class SDPHYCMDR(LiteXModule):
-    def __init__(self, sdpads_layout, sys_clk_freq, cmd_timeout, cmdw):
+    def __init__(self, sdpads_layout, sys_clk_freq, cmd_timeout, cmdw, buffered_capture=False):
         self.pads_in  = pads_in  = stream.Endpoint(sdpads_layout)
         self.pads_out = pads_out = stream.Endpoint(sdpads_layout)
         self.sink     = sink     = stream.Endpoint([("cmd_type", 2), ("data_type", 2), ("length", 8)])
         self.source   = source   = stream.Endpoint([("data", 8), ("status", 3)])
 
+        self.clock_paused = Signal()
+        self.timeout_stage = Signal(2)
+        self.timeout_detail = Signal(9)
         self.timeout  = CSRStorage(32, reset=int(cmd_timeout*sys_clk_freq))
 
         # # #
 
         timeout = Signal(32)
-        count   = Signal(8)
+        expired = Signal(reset=1)
+        count   = Signal(5) # Standard SD responses contain at most 17 bytes.
+        tail_count = Signal(3)
         last_data = Signal(len(source.data))
+        penultimate = Signal(5)
+        last_byte = Signal()
+        defer_last = Signal()
+        wait_busy = Signal()
 
-        self.cmdr = cmdr = SDPHYR(sdpads_layout, cmd=True, data_width=1, skip_start_bit=False)
+        if buffered_capture:
+            self.cmdr = cmdr = SDPHYResponseCapture(sdpads_layout)
+        else:
+            self.cmdr = cmdr = SDPHYR(sdpads_layout, cmd=True, data_width=1, skip_start_bit=False)
         self.comb += pads_in.connect(cmdr.pads_in)
 
         self.fsm = fsm = FSM(reset_state="IDLE")
+        if buffered_capture:
+            self.comb += cmdr.enable.eq(fsm.ongoing("WAIT") | fsm.ongoing("CMD"))
+        detail = Cat(count, getattr(cmdr, "bit_index", C(0, 3)),
+            getattr(cmdr, "overflow", C(0, 1)))
         fsm.act("IDLE",
             # Preload Timeout with Cmd Timeout.
             NextValue(timeout, self.timeout.storage),
+            NextValue(expired, self.timeout.storage == 0),
             # Reset Count flag.
             NextValue(count, 0),
+            NextValue(tail_count, 0),
             # When the Cmd has been sent to the SDCard, get the response.
-            If(sink.valid & pads_out.ready & cmdw.done,
+            # Arm the receiver as soon as transmission completes. Input
+            # sampling is already qualified by pads_in.valid; arming need not
+            # propagate the shared clock CE through the descriptor/FSM path.
+            NextValue(penultimate, sink.length - 2),
+            NextValue(last_byte, sink.length == 1),
+            NextValue(defer_last, (sink.cmd_type == SDCARD_CTRL_RESPONSE_SHORT_BUSY) |
+                (sink.data_type == SDCARD_CTRL_DATA_TRANSFER_NONE)),
+            NextValue(wait_busy, sink.cmd_type == SDCARD_CTRL_RESPONSE_SHORT_BUSY),
+            If(sink.valid & cmdw.done,
+                NextValue(self.timeout_stage, 0),
+                NextValue(self.timeout_detail, 0),
                 NextValue(cmdr.reset, 1),
                 NextState("WAIT"),
             )
@@ -258,8 +424,13 @@ class SDPHYCMDR(LiteXModule):
                 NextState("CMD")
             ),
             # Timeout.
-            NextValue(timeout, timeout - 1),
-            If(timeout == 0,
+            If(~self.clock_paused,
+                NextValue(timeout, timeout - 1),
+                NextValue(expired, timeout == 1),
+            ),
+            If(expired,
+                NextValue(self.timeout_stage, 1),
+                NextValue(self.timeout_detail, detail),
                 NextState("TIMEOUT")
             )
         )
@@ -267,18 +438,18 @@ class SDPHYCMDR(LiteXModule):
             pads_out.clk.eq(1),
             source.valid.eq(cmdr.source.valid),
             source.status.eq(SDCARD_STREAM_STATUS_OK),
-            source.last.eq(count == (sink.length - 1)),
+            source.last.eq(last_byte),
             source.data.eq(cmdr.source.data),
             If(cmdr.source.valid & source.ready,
                 cmdr.source.ready.eq(1),
                 NextValue(count, count + 1),
+                NextValue(last_byte, count == penultimate),
                 If(source.last,
-                    If((sink.cmd_type == SDCARD_CTRL_RESPONSE_SHORT_BUSY) |
-                       (sink.data_type == SDCARD_CTRL_DATA_TRANSFER_NONE),
+                    If(defer_last,
                        # Generate the last valid cycle in BUSY or CLK8 state.
                         source.valid.eq(0),
                         NextValue(last_data, source.data),
-                        NextValue(count, 0),
+                        NextValue(tail_count, 0),
                         NextState("CLK8")
                     ).Else(
                         sink.ready.eq(1),
@@ -287,24 +458,30 @@ class SDPHYCMDR(LiteXModule):
                 )
             ),
             # Timeout.
-            NextValue(timeout, timeout - 1),
-            If(timeout == 0,
+            If(~self.clock_paused,
+                NextValue(timeout, timeout - 1),
+                NextValue(expired, timeout == 1),
+            ),
+            If(expired,
+                NextValue(self.timeout_stage, 2),
+                NextValue(self.timeout_detail, detail),
                 NextState("TIMEOUT")
             ),
         )
         fsm.act("BUSY",
             pads_out.clk.eq(1),
             # D0 is kept low by the SDCard while busy.
-            If(pads_in.valid & pads_in.data.i[0],
-                source.valid.eq(1),
-                source.last.eq(1),
-                source.status.eq(SDCARD_STREAM_STATUS_OK),
-                source.data.eq(last_data),
-                NextState("IDLE")
+            If(pads_in.data_i_ce & pads_in.data.i[0],
+                NextState("LAST")
             ),
             # Timeout.
-            NextValue(timeout, timeout - 1),
-            If(timeout == 0,
+            If(~self.clock_paused,
+                NextValue(timeout, timeout - 1),
+                NextValue(expired, timeout == 1),
+            ),
+            If(expired,
+                NextValue(self.timeout_stage, 3),
+                NextValue(self.timeout_detail, detail),
                 NextState("TIMEOUT")
             )
         )
@@ -312,35 +489,53 @@ class SDPHYCMDR(LiteXModule):
         # also 8 clk cycles before the next cmd can be sent.
         fsm.act("CLK8",
             pads_out.clk.eq(1),
-            pads_out.cmd.oe.eq(1),
-            pads_out.cmd.o.eq(1),
             If(pads_out.ready,
-                NextValue(count, count + 1),
-                If(count == (8-1),
-                    sink.ready.eq(1),
-                    If(sink.cmd_type == SDCARD_CTRL_RESPONSE_SHORT_BUSY,
+                NextValue(tail_count, tail_count + 1),
+                If(tail_count == (8-1),
+                    If(wait_busy,
                         NextState("BUSY")
                     ).Else(
-                        source.valid.eq(1),
-                        source.last.eq(1),
-                        source.status.eq(SDCARD_STREAM_STATUS_OK),
-                        source.data.eq(last_data),
-                        NextState("IDLE"),
+                        NextState("LAST"),
                     )                    
                 )
             )
         )
+        # Hold the deferred final byte until it is accepted. Apart from
+        # cutting the CLK8 timing path, this prevents a stalled FIFO from
+        # losing the last byte of an R1/R1b/R2 response.
+        fsm.act("LAST",
+            source.valid.eq(1), source.last.eq(1),
+            source.status.eq(SDCARD_STREAM_STATUS_OK), source.data.eq(last_data),
+            If(source.ready, sink.ready.eq(1), NextState("IDLE")))
         fsm.act("TIMEOUT",
-            sink.ready.eq(1), # Ack Cmd.
             source.valid.eq(1),
             source.last.eq(1),
             source.status.eq(SDCARD_STREAM_STATUS_TIMEOUT),
             If(source.ready,
+                sink.ready.eq(1),
                 NextState("IDLE")
             )
         )
 
 # SDCard PHY Data Write ----------------------------------------------------------------------------
+
+class SDPHYDATAWDisabled(LiteXModule):
+    """Read-only PHY endpoint; preserve the software register layout."""
+    def __init__(self, sdpads_layout):
+        self.pads_in = stream.Endpoint(sdpads_layout)
+        self.pads_out = stream.Endpoint(sdpads_layout)
+        self.sink = stream.Endpoint([("data", 8), ("last_block", 1)])
+        self.source = stream.Endpoint([("status", 3)])
+        self.stop = Signal()
+        self.timeout = Signal(32)
+        self.status = CSRStatus(3, description="Writes are disabled in this PHY.")
+        self.comb += [
+            self.source.valid.eq(self.sink.valid),
+            self.source.last.eq(1),
+            self.source.status.eq(SDCARD_STREAM_STATUS_TIMEOUT),
+            self.sink.ready.eq(self.source.ready),
+        ]
+
 
 class SDPHYDATAW(LiteXModule):
     def __init__(self, sdpads_layout, data_width, sys_clk_freq, write_timeout):
@@ -570,45 +765,73 @@ class SDPHYDATAW(LiteXModule):
 # SDCard PHY Data Read -----------------------------------------------------------------------------
 
 class SDPHYDATAR(LiteXModule):
-    def __init__(self, sdpads_layout, data_width, sys_clk_freq, data_timeout):
+    def __init__(self, sdpads_layout, data_width, sys_clk_freq, data_timeout, external_clock_pause=False, input_pipeline=False):
         self.pads_in  = pads_in  = stream.Endpoint(sdpads_layout)
         self.pads_out = pads_out = stream.Endpoint(sdpads_layout)
         self.sink     = sink     = stream.Endpoint([("block_length", 10)])
         self.source   = source   = stream.Endpoint([("data", 8), ("status", 3), ("drop", 1)])
         self.stop     = Signal()
+        self.clock_paused = Signal()
         self.abort    = Signal() # Return to IDLE (Cmd of the armed read failed).
 
         self.timeout  = CSRStorage(32, reset=int(data_timeout*sys_clk_freq))
 
+        if input_pipeline:
+            # DATA, its sample enable, and the decoded width have their own
+            # registers before entering the byte and CRC logic.
+            wire_pads = pads_in
+            pads_in = stream.Endpoint(sdpads_layout)
+            width_4x, width_8x = Signal(), Signal()
+            self.sync += [
+                pads_in.valid.eq(wire_pads.valid),
+                pads_in.data.i.eq(wire_pads.data.i),
+                width_4x.eq(data_width == SD_PHY_SPEED_4X),
+                width_8x.eq((data_width == SD_PHY_SPEED_8X) if len(wire_pads.data.i) >= 8 else 0),
+            ]
+            data_width = Cat(width_4x, width_8x)
+
+
         # # #
 
         timeout     = Signal(32)
+        expired     = Signal(reset=1)
+        pause = self.clock_paused if external_clock_pause else self.stop
         count       = Signal(max=2**len(sink.block_length) + 16) # 1 block + CRC (up to 16 bytes).
+        tail_count  = Signal(3)
         crc_count   = Signal(max=17)
         crc_len     = Signal(max=17)
         crc_correct = Signal()
         crc_error   = Signal()
         data_done   = Signal()
-        data_len    = Signal(max=9)
-        data_count  = Signal(16)
+        # Count wire symbols, not bits: a constant decrement avoids a bus-width
+        # mux in the bit-rate carry chain. At most 1023*8 symbols are needed.
+        data_count  = Signal(len(sink.block_length) + 3)
+        symbol_count = Signal(len(data_count))
+        symbol_cases = {"default": symbol_count.eq(sink.block_length << 3)}
+        if len(pads_in.data.i) >= 4:
+            symbol_cases[SD_PHY_SPEED_4X] = symbol_count.eq(sink.block_length << 1)
+        if len(pads_in.data.i) >= 8:
+            symbol_cases[SD_PHY_SPEED_8X] = symbol_count.eq(sink.block_length)
+        self.comb += Case(data_width, symbol_cases)
 
         datar_source  = stream.Endpoint([("data", 8)])
         datar_reset   = Signal()
         datar_valid   = Signal()
 
-        self.crc16 = crc16 = CRC16(pads_in.data.i, crc_count)
+        self.crc16 = crc16 = CRC16(pads_in.data.i, crc_count, serial_output=True)
 
         self.comb += [
             crc16.reset.eq(datar_reset),
-            data_done.eq(data_count == 0),
             crc16.enable.eq(datar_valid & ~data_done),
         ]
 
         self.sync += [
             If(crc16.reset,
-                data_count.eq(sink.block_length * 8),
+                data_count.eq(symbol_count),
+                data_done.eq(symbol_count == 0),
             ).Elif(crc16.enable,
-                data_count.eq(data_count - data_len),
+                data_count.eq(data_count - 1),
+                data_done.eq(data_count == 1),
             )
         ]
 
@@ -623,7 +846,6 @@ class SDPHYDATAR(LiteXModule):
         datar_cases["default"] = [
             datar_1x.source.connect(datar_source),
             crc_len.eq(2),
-            data_len.eq(1),
             datar_valid.eq(datar_1x.converter.sink.valid),
             crc_correct.eq(crc16.data_pads_out[0] == pads_in.data.i[0]),
         ]
@@ -638,7 +860,6 @@ class SDPHYDATAR(LiteXModule):
             datar_cases[SD_PHY_SPEED_4X] = [
                 datar_4x.source.connect(datar_source),
                 crc_len.eq(8),
-                data_len.eq(4),
                 datar_valid.eq(datar_4x.converter.sink.valid),
                 crc_correct.eq(crc16.data_pads_out[:4] == pads_in.data.i[:4]),
             ]
@@ -653,21 +874,33 @@ class SDPHYDATAR(LiteXModule):
             datar_cases[SD_PHY_SPEED_8X] = [
                 datar_8x.source.connect(datar_source),
                 crc_len.eq(16),
-                data_len.eq(8),
                 datar_valid.eq(datar_8x.converter.sink.valid),
                 crc_correct.eq(crc16.data_pads_out[:8] == pads_in.data.i[:8]),
             ]
 
         self.comb += Case(data_width, datar_cases)
 
+        # Block length/width remain stable for the descriptor's lifetime.
+        # Precompute limits before the first received byte instead of adding
+        # length and CRC size in the byte handshake/last path.
+        penultimate_count = Signal(len(count))
+        last_data = Signal(len(sink.block_length))
+        last_byte = Signal()
+        drop_byte = Signal()
+        self.sync += [penultimate_count.eq(sink.block_length + crc_len - 2),
+            last_data.eq(sink.block_length - 1)]
         self.fsm = fsm = ResetInserter()(FSM(reset_state="IDLE"))
         self.comb += fsm.reset.eq(self.abort)
         fsm.act("IDLE",
             NextValue(count, 0),
+            NextValue(tail_count, 0),
+            NextValue(last_byte, 0),
+            NextValue(drop_byte, sink.block_length == 0),
             NextValue(crc_count, 0),
-            If(sink.valid & pads_out.ready,
+            If(sink.valid & (1 if input_pipeline else pads_out.ready),
                 pads_out.clk.eq(1),
                 NextValue(timeout, self.timeout.storage),
+                NextValue(expired, self.timeout.storage == 0),
                 NextValue(crc_error, 0),
                 NextValue(datar_reset, 1),
                 NextState("WAIT")
@@ -679,8 +912,10 @@ class SDPHYDATAR(LiteXModule):
             If(datar_source.valid,
                 NextState("DATA")
             ),
-            NextValue(timeout, timeout - 1),
-            If(timeout == 0,
+            If(~pause,
+                NextValue(timeout, timeout - 1),
+                NextValue(expired, timeout == 1)),
+            If(expired,
                 sink.ready.eq(1),
                 NextState("TIMEOUT")
             )
@@ -690,17 +925,18 @@ class SDPHYDATAR(LiteXModule):
             source.valid.eq(datar_source.valid),
             source.status.eq(Mux(crc_error, SDCARD_STREAM_STATUS_CRCERROR, SDCARD_STREAM_STATUS_OK)),
             source.first.eq(count == 0),
-            source.last.eq(count == (sink.block_length + crc_len - 1)), # 1 block + CRC
-            source.drop.eq(count > (sink.block_length - 1)), # Drop CRC
+            source.last.eq(last_byte),
+            source.drop.eq(drop_byte),
             source.data.eq(datar_source.data),
             If(source.valid,
                 If(source.ready,
                     datar_source.ready.eq(1),
                     NextValue(count, count + 1),
-                    If(source.last,
+                    NextValue(last_byte, count == penultimate_count),
+                    If(count == last_data, NextValue(drop_byte, 1)),
+                    If(last_byte,
                         sink.ready.eq(1),
                         If(sink.last,
-                            NextValue(count, 0),
                             NextState("CLK8")
                         ).Else(
                             NextState("IDLE")
@@ -711,16 +947,18 @@ class SDPHYDATAR(LiteXModule):
                 )
             ),
             If(pads_in.valid & data_done & (crc_count < 16),
+                crc16.shift.eq(1),
                 NextValue(crc_count, crc_count + 1),
                 If(~crc_correct,
                     NextValue(crc_error, 1),
                 )
             ),
             # Timeout (frozen while the SD clock is stopped by back-pressure).
-            If(~self.stop,
+            If(~pause,
                 NextValue(timeout, timeout - 1),
+                NextValue(expired, timeout == 1),
             ),
-            If(timeout == 0,
+            If(expired,
                 sink.ready.eq(1),
                 NextState("TIMEOUT")
             )
@@ -728,8 +966,8 @@ class SDPHYDATAR(LiteXModule):
         fsm.act("CLK8",
             pads_out.clk.eq(1),
             If(pads_out.ready,
-                NextValue(count, count + 1),
-                If(count == (8-1),
+                NextValue(tail_count, tail_count + 1),
+                If(tail_count == (8-1),
                     NextState("IDLE")
                 )
             )
@@ -746,13 +984,24 @@ class SDPHYDATAR(LiteXModule):
 # SDCard PHY IO ------------------------------------------------------------------------------------
 
 class SDPHYIO(LiteXModule):
-    def add_data_i_ce(self, clocker, sdpads):
+    def add_data_i_ce(self, clocker, sdpads, fast_ce=None, slow_latency=0, cmd_valid=1, register_select=False):
         # Sample Data on Sys Clk before SDCard Clk rising edge.
         clk_i   = Signal()
         clk_i_d = Signal()
         self.specials += MultiReg(~clocker.clk, clk_i, n=1, odomain="sys") # n = 1 = SDROutput / SDRTristate delay.
         self.sync += clk_i_d.eq(clk_i)
-        self.comb += sdpads.data_i_ce.eq(clk_i & ~clk_i_d) # Rising Edge.
+        ce = clk_i & ~clk_i_d
+        for _ in range(slow_latency - int(register_select)):
+            delayed_ce = Signal()
+            self.sync += delayed_ce.eq(ce)
+            ce = delayed_ce
+        selected = ce if fast_ce is None else Mux(clocker.fast_mode, fast_ce, ce)
+        if register_select:
+            assert slow_latency > 0 and fast_ce is not None
+            self.sync += sdpads.data_i_ce.eq(selected)
+        else:
+            self.comb += sdpads.data_i_ce.eq(selected)
+        self.comb += sdpads.cmd_i_ce.eq(sdpads.data_i_ce & cmd_valid)
 
 class SDPHYIOGen(SDPHYIO):
     def __init__(self, clocker, sdpads, pads):
@@ -837,22 +1086,28 @@ class SDPHYIOEmulator(SDPHYIO):
 # SDCard PHY ---------------------------------------------------------------------------------------
 
 class SDPHY(LiteXModule):
-    def __init__(self, pads, device, sys_clk_freq, cmd_timeout=10e-3, data_timeout=10e-3, write_timeout=500e-3):
+    def __init__(self, pads, device, sys_clk_freq, cmd_timeout=10e-3, data_timeout=10e-3, write_timeout=500e-3, io_cls=None, continuous_clock=False, with_write=True, external_backpressure=False, clocker_divider_bits=9, clocker_max_divider_shift=1, clocker_registered_ce=False, with_cmd_packet_buffer=False, with_cmd_frame_input=False):
         use_emulator = hasattr(pads, "cmd_t") and hasattr(pads, "dat_t")
         self.card_detect = CSRStatus() # Assume SDCard is present if no cd pin.
-        self.comb += self.card_detect.status.eq(getattr(pads, "cd", 0))
+        # Card detect is asynchronous to the controller and only changes on
+        # insertion/removal. Keep it off the fast CSR read-multiplexer path.
+        self.specials += MultiReg(getattr(pads, "cd", 0), self.card_detect.status, odomain="sys")
 
         pads_data_width = len(pads.dat_t) if use_emulator else len(pads.data)
         sdpads_layout = _sdpads_layout(pads_data_width)
 
         data_width = Signal(2)
 
-        self.clocker = clocker = SDPHYClocker()
+        self.clocker = clocker = SDPHYClocker(divider_bits=clocker_divider_bits,
+            max_divider_shift=clocker_max_divider_shift, registered_ce=clocker_registered_ce)
         self.init    = init    = SDPHYInit(sdpads_layout, with_reset=hasattr(pads, "rst"))
-        self.cmdw    = cmdw    = SDPHYCMDW(sdpads_layout)
-        self.cmdr    = cmdr    = SDPHYCMDR(sdpads_layout, sys_clk_freq, cmd_timeout, cmdw)
-        self.dataw   = dataw   = SDPHYDATAW(sdpads_layout, data_width, sys_clk_freq, write_timeout)
-        self.datar   = datar   = SDPHYDATAR(sdpads_layout, data_width, sys_clk_freq, data_timeout)
+        self.cmdw    = cmdw    = (SDPHYCMDWPacket(sdpads_layout, with_frame_input=with_cmd_frame_input) if with_cmd_packet_buffer else SDPHYCMDW(sdpads_layout))
+        self.cmdr    = cmdr    = SDPHYCMDR(sdpads_layout, sys_clk_freq, cmd_timeout, cmdw,
+            buffered_capture=with_cmd_packet_buffer)
+        self.dataw   = dataw   = (SDPHYDATAW(sdpads_layout, data_width, sys_clk_freq, write_timeout)
+            if with_write else SDPHYDATAWDisabled(sdpads_layout))
+        self.datar   = datar   = SDPHYDATAR(sdpads_layout, data_width, sys_clk_freq, data_timeout,
+            external_clock_pause=external_backpressure, input_pipeline=clocker_registered_ce)
 
         # Defaults to 4x speed for retro-compatibility (1x when the pads have less than 4 data lines).
         self.settings = CSRStorage(fields=[
@@ -882,8 +1137,11 @@ class SDPHY(LiteXModule):
             self.support_8x = CSRConstant(1)
 
         # IOs
-        sdphy_cls = SDPHYIOEmulator if use_emulator else SDPHYIOGen
+        sdphy_cls = io_cls or (SDPHYIOEmulator if use_emulator else SDPHYIOGen)
         self.io = sdphy_cls(clocker, sdpads, pads)
+
+        if with_cmd_packet_buffer:
+            self.comb += sdpads.cmd_frame.eq(cmdw.frame_active)
 
         # Connect pads_out of submodules to physical pads ----------------------------------------
         self.comb += [
@@ -895,17 +1153,21 @@ class SDPHY(LiteXModule):
         ]
         for m in [init, cmdw, cmdr, dataw, datar]:
             self.comb += m.pads_out.ready.eq(self.clocker.ce)
-        self.comb += self.clocker.clk_en.eq(sdpads.clk)
+        self.comb += self.clocker.clk_en.eq(1 if continuous_clock else sdpads.clk)
 
         # Connect physical pads to pads_in of submodules -------------------------------------------
         for m in [init, cmdw, cmdr, dataw, datar]:
-            self.comb += m.pads_in.valid.eq(sdpads.data_i_ce)
+            self.comb += m.pads_in.valid.eq(sdpads.cmd_i_ce if m is cmdr else sdpads.data_i_ce)
+            self.comb += m.pads_in.data_i_ce.eq(sdpads.data_i_ce)
             self.comb += m.pads_in.cmd.i.eq(sdpads.cmd.i)
             self.comb += m.pads_in.data.i.eq(sdpads.data.i)
 
 
         # Speed Throttling -------------------------------------------------------------------------
-        self.comb += clocker.stop.eq(dataw.stop | datar.stop)
+        self.io_stop = Signal() # External FIFO headroom / receive pipeline allowance.
+        self.comb += [datar.clock_paused.eq(self.io_stop), cmdr.clock_paused.eq(self.io_stop)]
+        self.comb += clocker.stop.eq(self.io_stop if external_backpressure else
+            dataw.stop | datar.stop | self.io_stop)
 
         # Card Reset -------------------------------------------------------------------------------
         if hasattr(self.io, "card_reset"):

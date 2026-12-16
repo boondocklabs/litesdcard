@@ -57,7 +57,10 @@ class SDBlock2MemDMA(LiteXModule):
                 self.sink.ready.eq(1)
             ),
             fifo.source.connect(converter.sink),
-            converter.source.connect(self.dma.sink),
+            # SDCore marks every block's last byte. The CSR DMA transfer may
+            # span many blocks; terminate on its programmed byte length only.
+            converter.source.connect(self.dma.sink, omit={"last"}),
+            self.dma.sink.last.eq(0),
         ]
 
         # IRQ / Generate IRQ on DMA done rising edge

@@ -17,13 +17,38 @@ from litex.soc.interconnect import stream
 from litesdcard.common import *
 from litesdcard.crc import CRC
 
+class _SDReadCRC4(LiteXModule):
+    """Check the four on-wire CRC16s as the system consumes each data byte."""
+    def __init__(self, source, clear):
+        accepted = source.valid & source.ready
+        self.error = Signal()
+        mismatches = []
+        count = Signal(max=9)
+        for lane in range(4):
+            state = Signal(16)
+            # The byte converter emits the earlier symbol in the upper nibble.
+            early, late = source.data[4 + lane], source.data[lane]
+            f0, f1 = state[15] ^ early, state[14] ^ late
+            shifted = (state << 2) ^ (Replicate(f0, 16) & 0x2042) ^ (Replicate(f1, 16) & 0x1021)
+            mismatches.append((state[15] ^ early) | (state[14] ^ late))
+            self.sync += If(clear | (accepted & source.last), state.eq(0)).Elif(accepted,
+                If(source.drop, state.eq(state << 2)).Else(state.eq(shifted)))
+        self.sync += If(clear | (accepted & source.last), count.eq(0)).Elif(
+            accepted & source.drop & (count != 8), count.eq(count + 1))
+        self.comb += self.error.eq(accepted & (
+            (source.drop & (Cat(*mismatches) != 0)) |
+            (source.last & (~source.drop | (count != 7))) |
+            (~source.drop & (count != 0)) | (source.drop & (count == 8))))
+
+
 # SDCore -------------------------------------------------------------------------------------------
 
 class SDCore(LiteXModule):
-    def __init__(self, phy):
+    def __init__(self, phy, with_read_burst=False, read_crc4=None):
         self.sink   = stream.Endpoint([("data", 8)])
         self.source = stream.Endpoint([("data", 8)])
         self.irq = Signal()
+        self.read_abort = Signal()
 
         # Cmd Registers.
         self.cmd_argument = CSRStorage(32, description="SDCard Cmd Argument.")
@@ -59,7 +84,8 @@ class SDCore(LiteXModule):
         # Register Mapping -------------------------------------------------------------------------
         cmd_argument = self.cmd_argument.storage
         cmd_command  = self.cmd_command.storage
-        cmd_send     = self.cmd_send.wr_stb
+        self.transfer_inhibit = Signal()
+        cmd_send     = self.cmd_send.wr_stb & ~self.transfer_inhibit
         cmd_response = self.cmd_response.status
         cmd_event    = self.cmd_event.status
         data_event   = self.data_event.status
@@ -135,6 +161,25 @@ class SDCore(LiteXModule):
         self.sync += done_d.eq(cmd_done)
         self.sync += self.irq.eq(cmd_done & ~done_d)
 
+        # The split-clock PHY expands one transfer descriptor locally. The
+        # generic PHY still requests and acknowledges one block at a time.
+        if with_read_burst:
+            read_request = [
+                phy.datar.sink.valid.eq((data_read_count == 0) & (block_count != 0)),
+                phy.datar.sink.block_length.eq(block_length),
+                phy.datar.sink.block_count.eq(block_count),
+                If(phy.datar.sink.valid & phy.datar.sink.ready,
+                    NextValue(data_read_count, 1)),
+            ]
+        else:
+            read_request = [
+                phy.datar.sink.valid.eq(data_read_count != block_count),
+                phy.datar.sink.block_length.eq(block_length),
+                phy.datar.sink.last.eq(data_read_count == (block_count - 1)),
+                If(phy.datar.sink.valid & phy.datar.sink.ready,
+                    NextValue(data_read_count, data_read_count + 1)),
+            ]
+
         # Main FSM ---------------------------------------------------------------------------------
         self.fsm = fsm = FSM()
         fsm.act("IDLE",
@@ -208,16 +253,8 @@ class SDCore(LiteXModule):
                 phy.cmdr.sink.length.eq(48//8)
             ),
 
-            # Start looking for read data in parallel with the command response. Some cards
-            # can drive DAT before the CMD response has fully completed.
-            If(data_type == SDCARD_CTRL_DATA_TRANSFER_READ,
-                phy.datar.sink.valid.eq(data_read_count != block_count),
-                phy.datar.sink.block_length.eq(block_length),
-                phy.datar.sink.last.eq(data_read_count == (block_count - 1)),
-                If(phy.datar.sink.ready,
-                    NextValue(data_read_count, data_read_count + 1),
-                ),
-            ),
+            # Start looking for DAT while the command response is still arriving.
+            If(data_type == SDCARD_CTRL_DATA_TRANSFER_READ, *read_request),
 
             # Receive the Cmd Response from the PHY.
             phy.cmdr.source.ready.eq(1),
@@ -302,14 +339,12 @@ class SDCore(LiteXModule):
                 )
             )
         )
+        received_crc_error = data_read_fifo.source.status == SDCARD_STREAM_STATUS_CRCERROR
+        if read_crc4 is not None:
+            self.read_crc4 = wire_crc = _SDReadCRC4(data_read_fifo.source, data_read_fifo.reset)
+            received_crc_error = Mux(read_crc4, wire_crc.error, received_crc_error)
         fsm.act("DATA-READ",
-            # Send Data Response information to the PHY.
-            phy.datar.sink.valid.eq(data_read_count != block_count),
-            phy.datar.sink.block_length.eq(block_length),
-            phy.datar.sink.last.eq(data_read_count == (block_count - 1)),
-            If(phy.datar.sink.ready,
-                NextValue(data_read_count, data_read_count + 1),
-            ),
+            *read_request,
 
             # Receive Data Response and Status from the PHY.
             If(data_read_fifo.source.valid,
@@ -331,7 +366,7 @@ class SDCore(LiteXModule):
                             NextState("IDLE")
                         )
                     ),
-                    If(data_read_fifo.source.status == SDCARD_STREAM_STATUS_CRCERROR,
+                    If(received_crc_error,
                         NextValue(data_crc, 1),
                     ),
                 # On Timeout: set Data Timeout and return to Idle.
@@ -340,5 +375,10 @@ class SDCore(LiteXModule):
                     data_read_fifo.source.ready.eq(1),
                     NextState("IDLE")
                 )
+            ),
+            If(self.read_abort,
+                NextValue(data_error, 1),
+                datar_abort.eq(1),
+                NextState("IDLE"),
             )
         )
